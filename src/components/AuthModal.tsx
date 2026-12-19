@@ -66,7 +66,14 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     if (!supabase) return;
     setSending(true);
     try {
-      await supabase.auth.signOut();
+      const { error: signOutErr } = await supabase.auth.signOut();
+      if (signOutErr) {
+        await supabase.auth.signOut({ scope: 'local' });
+      }
+      onSignedOut();
+      onClose();
+    } catch {
+      await supabase.auth.signOut({ scope: 'local' });
       onSignedOut();
       onClose();
     } finally {

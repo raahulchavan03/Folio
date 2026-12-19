@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'framer-motion';
 import {
+  AlertCircle,
   BookOpen,
   Cloud,
   Plus,
@@ -11,6 +12,7 @@ import {
   UserCheck,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
 import type { User } from '@supabase/supabase-js';
 import type { BookMeta, ShelfRect } from '../types';
@@ -21,8 +23,12 @@ interface BookshelfProps {
   muted: boolean;
   hasApiKey: boolean;
   isUploading: boolean;
+  isLibraryLoading: boolean;
+  authInitialized: boolean;
+  errorMessage: string | null;
   user: User | null;
   supabaseReady: boolean;
+  onDismissError: () => void;
   onToggleMute: () => void;
   onOpenSettings: () => void;
   onOpenAuth: () => void;
@@ -44,8 +50,12 @@ export const Bookshelf: React.FC<BookshelfProps> = ({
   muted,
   hasApiKey,
   isUploading,
+  isLibraryLoading,
+  authInitialized,
+  errorMessage,
   user,
   supabaseReady,
+  onDismissError,
   onToggleMute,
   onOpenSettings,
   onOpenAuth,
@@ -126,7 +136,9 @@ export const Bookshelf: React.FC<BookshelfProps> = ({
   };
 
   const isDimmed = activeBookId !== null;
-  const isReadOnlyDemo = supabaseReady && !user;
+  const isReadOnlyDemo = supabaseReady && authInitialized && !user;
+  const isSignedInEmpty =
+    supabaseReady && authInitialized && Boolean(user) && !isLibraryLoading && books.length === 0;
 
   return (
     <div
@@ -162,7 +174,7 @@ export const Bookshelf: React.FC<BookshelfProps> = ({
           </div>
 
           <div className="toolbar-actions">
-            {supabaseReady && (
+            {supabaseReady && authInitialized && (
               <button
                 type="button"
                 className="pill-btn"
@@ -255,16 +267,179 @@ export const Bookshelf: React.FC<BookshelfProps> = ({
                 lineHeight: 1.4,
               }}
             >
-              {isReadOnlyDemo
-                ? 'Demo shelf · Sign in to upload PDFs and sync across devices'
-                : user
-                  ? `${books.length} ${books.length === 1 ? 'volume' : 'volumes'} synced privately to your cloud shelf`
-                  : `${books.length} ${books.length === 1 ? 'volume' : 'volumes'} saved on this shelf · Drop any PDF to add`}
+              {!authInitialized || isLibraryLoading
+                ? 'Restoring your bookshelf…'
+                : isReadOnlyDemo
+                  ? 'Demo shelf · Sign in to upload PDFs and sync across devices'
+                  : user
+                    ? books.length === 0
+                      ? 'Your personal cloud shelf is empty — add your first PDF'
+                      : `${books.length} ${books.length === 1 ? 'volume' : 'volumes'} synced privately to your cloud shelf`
+                    : `${books.length} ${books.length === 1 ? 'volume' : 'volumes'} saved on this shelf · Drop any PDF to add`}
             </p>
           </div>
         </div>
 
-        {rows.map((rowItems, rowIndex) => (
+        {/* Persistent, dismissible real error banner (upload / DB / storage / auth errors) */}
+        {errorMessage && (
+          <div
+            role="alert"
+            style={{
+              margin: '18px 16px 0',
+              padding: '12px 14px',
+              borderRadius: 12,
+              background: 'rgba(168, 44, 34, 0.1)',
+              border: '1px solid rgba(168, 44, 34, 0.28)',
+              color: '#6d1e17',
+              display: 'flex',
+              alignItems: 'flex-start',
+              justifyContent: 'space-between',
+              gap: 10,
+              fontSize: 13,
+              lineHeight: 1.45,
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'flex-start', gap: 9, minWidth: 0 }}>
+              <AlertCircle size={16} style={{ marginTop: 2, flexShrink: 0 }} />
+              <div style={{ wordBreak: 'break-word' }}>{errorMessage}</div>
+            </div>
+            <button
+              type="button"
+              onClick={onDismissError}
+              aria-label="Dismiss error"
+              style={{
+                border: 'none',
+                background: 'transparent',
+                color: '#6d1e17',
+                cursor: 'pointer',
+                padding: 2,
+                flexShrink: 0,
+              }}
+            >
+              <X size={15} />
+            </button>
+          </div>
+        )}
+
+        {!authInitialized || isLibraryLoading ? (
+          /* Warm shelf skeleton while restoring Supabase session (prevents signed-out/demo flash) */
+          <section className="shelf-row-wrapper" aria-busy="true" aria-label="Loading bookshelf">
+            <div
+              className="shelf-books"
+              style={{
+                gridTemplateColumns: `repeat(${booksPerRow}, minmax(0, 1fr))`,
+              }}
+            >
+              {Array.from({ length: Math.min(3, booksPerRow) }).map((_, i) => (
+                <div key={i} className="book-slot">
+                  <div
+                    className="shimmer-line"
+                    style={{
+                      width: isMobile ? 124 : 150,
+                      height: isMobile ? 168 : 204,
+                      borderRadius: '3px 6px 6px 3px',
+                    }}
+                  />
+                  <div className="book-label-caption">
+                    <div className="shimmer-line" style={{ width: 92, height: 10, margin: '0 auto' }} />
+                  </div>
+                </div>
+              ))}
+            </div>
+            <div className="wooden-plank" aria-hidden="true">
+              <div className="wooden-plank-top" />
+              <div className="wooden-plank-front" />
+            </div>
+          </section>
+        ) : isSignedInEmpty ? (
+          /* Clean empty-shelf state for brand-new or empty signed-in users */
+          <>
+            <section className="shelf-row-wrapper" aria-label="Empty bookshelf">
+              <div
+                style={{
+                  position: 'relative',
+                  zIndex: 2,
+                  padding: isMobile ? '28px 18px 24px' : '42px 24px 30px',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  alignItems: 'center',
+                  textAlign: 'center',
+                }}
+              >
+                <div
+                  style={{
+                    maxWidth: 420,
+                    width: '100%',
+                    padding: isMobile ? '26px 20px' : '32px 28px',
+                    borderRadius: 18,
+                    background: 'rgba(255, 251, 244, 0.72)',
+                    backdropFilter: 'blur(10px)',
+                    border: '1px dashed rgba(126, 78, 36, 0.34)',
+                    boxShadow: '0 14px 32px -14px rgba(58, 34, 14, 0.24)',
+                  }}
+                >
+                  <div
+                    style={{
+                      width: 52,
+                      height: 52,
+                      borderRadius: 999,
+                      margin: '0 auto 14px',
+                      background: 'rgba(133, 86, 50, 0.14)',
+                      color: '#6e4320',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                    }}
+                  >
+                    <Upload size={22} />
+                  </div>
+                  <h2
+                    style={{
+                      margin: '0 0 6px',
+                      fontFamily: 'var(--font-serif)',
+                      fontSize: 24,
+                      fontWeight: 500,
+                      color: '#322114',
+                    }}
+                  >
+                    Add your first PDF
+                  </h2>
+                  <p
+                    style={{
+                      margin: '0 0 20px',
+                      fontSize: 13.5,
+                      color: '#6f553c',
+                      lineHeight: 1.5,
+                    }}
+                  >
+                    Your personal cloud shelf is fresh and empty. Upload a PDF (or drop it here) to extract its 3D cover and sync across Mac, iPhone, and iPad.
+                  </p>
+                  <button
+                    type="button"
+                    className="pill-btn primary"
+                    style={{ height: 42, padding: '0 22px', fontSize: 14 }}
+                    onClick={handleAddTrigger}
+                    disabled={isUploading}
+                  >
+                    <Plus size={16} />
+                    <span>{isUploading ? 'Uploading PDF…' : 'Choose PDF'}</span>
+                  </button>
+                </div>
+              </div>
+              <div className="wooden-plank" aria-hidden="true">
+                <div className="wooden-plank-top" />
+                <div className="wooden-plank-front" />
+              </div>
+            </section>
+            <section className="shelf-row-wrapper" aria-hidden="true">
+              <div style={{ height: isMobile ? 96 : 130 }} />
+              <div className="wooden-plank">
+                <div className="wooden-plank-top" />
+                <div className="wooden-plank-front" />
+              </div>
+            </section>
+          </>
+        ) : rows.map((rowItems, rowIndex) => (
           <section key={rowIndex} className="shelf-row-wrapper" aria-label={`Shelf row ${rowIndex + 1}`}>
             <div
               className="shelf-books"
@@ -464,7 +639,8 @@ export const Bookshelf: React.FC<BookshelfProps> = ({
               <div className="wooden-plank-front" />
             </div>
           </section>
-        ))}
+        ))
+        }
       </main>
 
       {dragOver && (

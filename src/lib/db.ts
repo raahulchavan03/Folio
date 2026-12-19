@@ -111,6 +111,29 @@ export async function deleteBookRecord(id: string): Promise<void> {
   });
 }
 
+/** Remove all cached cloud PDFs belonging to other users (or everyone on sign-out) */
+export async function clearCloudBookCache(keepUserId?: string | null): Promise<void> {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, 'readwrite');
+    const store = tx.objectStore(STORE_NAME);
+    const req = store.openCursor();
+
+    req.onsuccess = () => {
+      const cursor = req.result;
+      if (!cursor) return;
+      const rec = cursor.value as BookRecord;
+      if (rec.isCloud && (!keepUserId || rec.userId !== keepUserId)) {
+        cursor.delete();
+      }
+      cursor.continue();
+    };
+
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error('Failed to clear cloud cache'));
+  });
+}
+
 export function hasSeededSamples(): boolean {
   try {
     return localStorage.getItem(META_KEY) === 'true';

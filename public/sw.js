@@ -1,7 +1,7 @@
 // Minimal production-safe Service Worker for Folio PWA installability.
 // Always bypasses /api/* and Supabase network calls so auth & AI stay fresh.
 
-const CACHE_NAME = 'folio-shell-v1';
+const CACHE_NAME = 'folio-shell-v2';
 const SHELL_ASSETS = ['/', '/manifest.webmanifest', '/icon-192.png', '/icon-512.png', '/icon.svg'];
 
 self.addEventListener('install', (event) => {

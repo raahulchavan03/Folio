@@ -3,6 +3,7 @@ import { AnimatePresence, motion } from 'framer-motion';
 import type { User } from '@supabase/supabase-js';
 import type { BookMeta, GeminiSettings, ReaderTheme, ShelfRect } from './types';
 import {
+  clearCloudBookCache,
   deleteBookRecord,
   getAllBookMeta,
   getBookRecord,
@@ -19,7 +20,7 @@ import {
   syncCloudBookProgress,
   uploadCloudBook,
 } from './lib/cloudLibrary';
-import { isSupabaseConfigured, supabase } from './lib/supabase';
+import { formatErrorMessage, isSupabaseConfigured, supabase } from './lib/supabase';
 import { extractBookInfo, loadPdfDocument, type PDFDocumentProxy } from './lib/pdf';
 import { createSampleBooks } from './lib/sampleBooks';
 import { bookAudio } from './lib/audio';
@@ -44,7 +45,6 @@ function computePageSize(
   isPortrait: boolean
 ): { width: number; height: number } {
   if (isPortrait) {
-    // Full single-page reading layout on iPhone / narrow screens
     const maxWidth = Math.max(260, vw - 32);
     const maxHeight = Math.max(360, vh - 164);
     let pageHeight = Math.min(maxHeight, 760);
@@ -56,7 +56,6 @@ function computePageSize(
     return { width: pageWidth, height: pageHeight };
   }
 
-  // Two-page open spread on iPad / tablet / desktop
   const maxTotalWidth = Math.max(480, vw - 120);
   const maxHeight = Math.max(360, vh - 156);
 
@@ -71,13 +70,36 @@ function computePageSize(
   return { width: pageWidth, height: pageHeight };
 }
 
+function stripOAuthUrlParams(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const url = new URL(window.location.href);
+    const hadAuthParams =
+      url.searchParams.has('code') ||
+      url.searchParams.has('error') ||
+      url.searchParams.has('error_description') ||
+      url.hash.includes('access_token=') ||
+      url.hash.includes('refresh_token=');
+    if (hadAuthParams) {
+      url.searchParams.delete('code');
+      url.searchParams.delete('error');
+      url.searchParams.delete('error_description');
+      window.history.replaceState({}, document.title, url.pathname + url.search);
+    }
+  } catch {
+    // ignore URL manipulation issues
+  }
+}
+
 export const App: React.FC = () => {
   const [user, setUser] = useState<User | null>(null);
   const [authInitialized, setAuthInitialized] = useState(!isSupabaseConfigured);
   const [authOpen, setAuthOpen] = useState(false);
 
   const [books, setBooks] = useState<BookMeta[]>([]);
+  const [isLibraryLoading, setIsLibraryLoading] = useState(true);
   const [isUploading, setIsUploading] = useState(false);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
   const [muted, setMuted] = useState<boolean>(() => bookAudio.isMuted());
@@ -102,9 +124,17 @@ export const App: React.FC = () => {
     h: typeof window !== 'undefined' ? window.innerHeight : 800,
   });
 
+  // Track primitive userId so token refreshes never reset the shelf or flash demo state
+  const userId = user?.id ?? null;
+
   // 1-second debounced reading progress sync timer
   const syncTimerRef = useRef<number | null>(null);
-  const pendingProgressRef = useRef<{ bookId: string; page: number; pageCount: number; isCloud: boolean } | null>(null);
+  const pendingProgressRef = useRef<{
+    bookId: string;
+    page: number;
+    pageCount: number;
+    isCloud: boolean;
+  } | null>(null);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -145,74 +175,142 @@ export const App: React.FC = () => {
     };
   }, [flushPendingProgress]);
 
-  // Listen to Supabase Auth session changes
+  // Robust Supabase Auth session restoration + iOS PWA visibility token refresh
   useEffect(() => {
     if (!supabase) return;
 
     let mounted = true;
-    void supabase.auth.getSession().then(({ data }) => {
-      if (mounted) {
-        setUser(data.session?.user ?? null);
+    let settled = false;
+
+    const client = supabase;
+
+    // Official Supabase v2 pattern: listen to onAuthStateChange (fires INITIAL_SESSION first)
+    const { data: listener } = client.auth.onAuthStateChange((event, nextSession) => {
+      if (!mounted) return;
+
+      if (event === 'INITIAL_SESSION' || event === 'SIGNED_IN') {
+        settled = true;
+        setUser((prev) =>
+          prev?.id === nextSession?.user?.id ? prev : nextSession?.user ?? null
+        );
+        setAuthInitialized(true);
+        if (event === 'SIGNED_IN') {
+          setErrorBanner(null);
+          stripOAuthUrlParams();
+        }
+      } else if (event === 'TOKEN_REFRESHED' || event === 'USER_UPDATED') {
+        // Keep session alive silently without flashing or reloading books
+        if (nextSession?.user) {
+          setUser((prev) =>
+            prev?.id === nextSession.user.id ? prev : nextSession.user
+          );
+        }
+      } else if (event === 'SIGNED_OUT') {
+        settled = true;
+        setUser(null);
+        setSession(null);
+        setBooks([]);
+        setErrorBanner(null);
         setAuthInitialized(true);
       }
     });
 
-    const { data: listener } = supabase.auth.onAuthStateChange((_event, nextSession) => {
-      if (mounted) {
-        setUser(nextSession?.user ?? null);
-        setAuthInitialized(true);
+    // Safety fallback if INITIAL_SESSION hasn't settled quickly (e.g. cold mobile restore)
+    void client.auth.getSession().then(({ data, error }) => {
+      if (!mounted || settled) return;
+      if (error) {
+        console.warn('Session restore warning:', error.message);
+      }
+      setUser(data.session?.user ?? null);
+      setAuthInitialized(true);
+      if (data.session?.user) {
+        stripOAuthUrlParams();
       }
     });
+
+    // Keep auto-refresh active while foregrounded on Mac, iPhone, and iPad
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void client.auth.startAutoRefresh();
+      } else {
+        void client.auth.stopAutoRefresh();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    void client.auth.startAutoRefresh();
 
     return () => {
       mounted = false;
       listener.subscription.unsubscribe();
+      document.removeEventListener('visibilitychange', handleVisibility);
     };
   }, []);
 
-  // Load sample demo shelf when signed out (or unconfigured), OR per-user cloud shelf when signed in
-  const loadSampleDemoBooks = useCallback(async () => {
+  // Load ONLY sample demo books for signed-out visitors
+  const loadSampleDemoBooks = useCallback(async (): Promise<BookMeta[]> => {
     try {
       const existing = await getAllBookMeta();
-      const samplesOnly = existing.filter((b) => b.isSample || !b.isCloud);
-      if (samplesOnly.length === 0 && !hasSeededSamples()) {
+      const onlySamples = existing.filter((b) => b.isSample);
+      if (isSupabaseConfigured) {
+        if (onlySamples.length > 0) return onlySamples;
+        const samples = await createSampleBooks();
+        for (const rec of samples) {
+          await saveBookRecord(rec);
+        }
+        markSamplesSeeded();
+        return samples.map(({ pdfData: _p, ...meta }) => meta);
+      }
+
+      // Non-Supabase local-only fallback
+      const localOnly = existing.filter((b) => !b.isCloud);
+      if (localOnly.length === 0 && !hasSeededSamples()) {
         const samples = await createSampleBooks();
         for (const rec of samples) {
           await saveBookRecord(rec);
         }
         markSamplesSeeded();
         const refreshed = await getAllBookMeta();
-        return refreshed.filter((b) => !isSupabaseConfigured || b.isSample);
+        return refreshed.filter((b) => !b.isCloud);
       }
-      if (isSupabaseConfigured) {
-        // When signed out with Supabase enabled, keep demo shelf strictly sample books
-        const onlySamples = existing.filter((b) => b.isSample);
-        if (onlySamples.length > 0) return onlySamples;
-        const samples = await createSampleBooks();
-        for (const rec of samples) {
-          await saveBookRecord(rec);
-        }
-        return samples.map(({ pdfData: _p, ...meta }) => meta);
-      }
-      return samplesOnly;
+      return localOnly;
     } catch (err) {
       console.error('Failed to initialize sample shelf:', err);
       return [];
     }
   }, []);
 
+  // Strict library isolation keyed ONLY by primitive userId
   useEffect(() => {
     if (!authInitialized) return;
     let cancelled = false;
 
     async function loadLibrary() {
+      // Immediately clear previous user's/demo books so they NEVER mix or flash
+      setBooks([]);
+      setIsLibraryLoading(true);
+      setErrorBanner(null);
+
       try {
-        if (isSupabaseConfigured && user) {
-          const cloudBooks = await fetchUserCloudBooks(user.id);
+        if (isSupabaseConfigured && userId) {
+          // Purge any cached cloud PDFs from a different user account
+          try {
+            await clearCloudBookCache(userId);
+          } catch {
+            // non-fatal
+          }
+          const cloudBooks = await fetchUserCloudBooks(userId);
           if (!cancelled) {
             setBooks(cloudBooks);
           }
         } else {
+          // Signed out: clear any signed-in cloud PDFs cached locally
+          if (isSupabaseConfigured) {
+            try {
+              await clearCloudBookCache(null);
+            } catch {
+              // non-fatal
+            }
+          }
           const demoBooks = await loadSampleDemoBooks();
           if (!cancelled) {
             setBooks(demoBooks);
@@ -221,7 +319,17 @@ export const App: React.FC = () => {
       } catch (err) {
         console.error('Library load failed:', err);
         if (!cancelled) {
-          showToast('Could not load library. Check your connection or Supabase config.');
+          setBooks([]); // Never fall back to demo books when signed in!
+          setErrorBanner(
+            formatErrorMessage(
+              err,
+              'Could not load your bookshelf from Supabase. Check your connection and try refreshing.'
+            )
+          );
+        }
+      } finally {
+        if (!cancelled) {
+          setIsLibraryLoading(false);
         }
       }
     }
@@ -230,7 +338,7 @@ export const App: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [authInitialized, user, loadSampleDemoBooks, showToast]);
+  }, [authInitialized, userId, loadSampleDemoBooks]);
 
   const handleToggleMute = useCallback(() => {
     setMuted(bookAudio.toggleMute());
@@ -258,33 +366,38 @@ export const App: React.FC = () => {
     [showToast]
   );
 
-  // Upload PDFs: to Supabase cloud when signed in, or IndexedDB when Supabase isn't configured
+  // Upload PDFs: to Supabase cloud when signed in, with real visible errors on failure
   const handleUploadFiles = useCallback(
     async (files: FileList | File[]) => {
-      if (isSupabaseConfigured && !user) {
+      if (isSupabaseConfigured && !userId) {
         setAuthOpen(true);
         return;
       }
 
       const list = Array.from(files).filter(
-        (f) => f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf')
+        (f) =>
+          f.type === 'application/pdf' ||
+          f.name.toLowerCase().endsWith('.pdf')
       );
+
       if (list.length === 0) {
-        showToast('Please select valid PDF files.');
+        setErrorBanner('Please choose a valid PDF file (.pdf).');
         return;
       }
 
+      setErrorBanner(null);
       setIsUploading(true);
       const newlyAdded: BookMeta[] = [];
+      const errors: string[] = [];
 
       for (const file of list) {
         try {
-          if (isSupabaseConfigured && user) {
-            const meta = await uploadCloudBook(user.id, file);
+          if (isSupabaseConfigured && userId) {
+            const meta = await uploadCloudBook(userId, file);
             newlyAdded.push(meta);
           } else {
             const arrayBuffer = await file.arrayBuffer();
-            const info = await extractBookInfo(arrayBuffer, file.name);
+            const info = await extractBookInfo(arrayBuffer.slice(0), file.name);
             const id = `pdf-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
             const now = Date.now();
             const record = {
@@ -309,11 +422,7 @@ export const App: React.FC = () => {
           }
         } catch (err) {
           console.error(`Failed to upload ${file.name}:`, err);
-          showToast(
-            err instanceof Error
-              ? `Couldn't add "${file.name}": ${err.message}`
-              : `Couldn't add "${file.name}".`
-          );
+          errors.push(`"${file.name}": ${formatErrorMessage(err, 'Upload failed.')}`);
         }
       }
 
@@ -329,16 +438,21 @@ export const App: React.FC = () => {
         );
       }
 
+      if (errors.length > 0) {
+        setErrorBanner(errors.join(' | '));
+      }
+
       setIsUploading(false);
     },
-    [showToast, user]
+    [showToast, userId]
   );
 
   // Delete book (DB row + Storage files when cloud-synced)
   const handleDeleteBook = useCallback(
     async (book: BookMeta) => {
       try {
-        if (book.isCloud && isSupabaseConfigured && user) {
+        setErrorBanner(null);
+        if (book.isCloud && isSupabaseConfigured && userId) {
           await deleteCloudBook(book);
         } else {
           await deleteBookRecord(book.id);
@@ -347,15 +461,16 @@ export const App: React.FC = () => {
         showToast(`Removed "${book.title}".`);
       } catch (err) {
         console.error('Delete failed:', err);
-        showToast('Could not remove book.');
+        setErrorBanner(`Could not delete "${book.title}": ${formatErrorMessage(err, 'Please try again.')}`);
       }
     },
-    [showToast, user]
+    [showToast, userId]
   );
 
-  // Lift book off shelf & preload PDF (from local cache or private Supabase Storage)
+  // Lift book off shelf & preload PDF (from same-user local cache or private Supabase Storage)
   const handleSelectBook = useCallback(
     async (book: BookMeta, rect: ShelfRect) => {
+      setErrorBanner(null);
       bookAudio.playPickUp();
       setSession({
         book,
@@ -386,11 +501,11 @@ export const App: React.FC = () => {
         });
       } catch (err) {
         console.error('Failed to open PDF:', err);
-        showToast(err instanceof Error ? err.message : 'Failed to open PDF document.');
+        setErrorBanner(formatErrorMessage(err, 'Failed to open PDF document.'));
         setSession(null);
       }
     },
-    [showToast]
+    []
   );
 
   const handleReachedCenter = useCallback(() => {
@@ -444,7 +559,6 @@ export const App: React.FC = () => {
   const handleCloseAnimationComplete = useCallback(() => {
     setSession((prev) => {
       if (prev?.pdfDoc) {
-        // Fully destroy PDF.js document worker cache on close to reclaim RAM on iOS
         void prev.pdfDoc.cleanup();
         void prev.pdfDoc.destroy();
       }
@@ -467,8 +581,8 @@ export const App: React.FC = () => {
         )
       );
 
-      // Don't write sample read-only demo progress to cloud
-      if (isSupabaseConfigured && !user && session.book.isSample) {
+      // Don't write sample read-only demo progress when signed out
+      if (isSupabaseConfigured && !userId && session.book.isSample) {
         return;
       }
 
@@ -476,7 +590,7 @@ export const App: React.FC = () => {
         bookId: id,
         page: lastPdfPage,
         pageCount,
-        isCloud: Boolean(isCloud && isSupabaseConfigured && user),
+        isCloud: Boolean(isCloud && isSupabaseConfigured && userId),
       };
 
       if (syncTimerRef.current !== null) {
@@ -487,7 +601,7 @@ export const App: React.FC = () => {
         flushPendingProgress();
       }, 1000);
     },
-    [flushPendingProgress, session, user]
+    [flushPendingProgress, session, userId]
   );
 
   const isPortrait = viewport.w < 768;
@@ -504,8 +618,12 @@ export const App: React.FC = () => {
         muted={muted}
         hasApiKey={Boolean(geminiSettings.apiKey.trim())}
         isUploading={isUploading}
+        isLibraryLoading={isLibraryLoading}
+        authInitialized={authInitialized}
+        errorMessage={errorBanner}
         user={user}
         supabaseReady={isSupabaseConfigured}
+        onDismissError={() => setErrorBanner(null)}
         onToggleMute={handleToggleMute}
         onOpenSettings={() => setSettingsOpen(true)}
         onOpenAuth={() => setAuthOpen(true)}
@@ -565,6 +683,7 @@ export const App: React.FC = () => {
         onClose={() => setAuthOpen(false)}
         onSignedOut={() => {
           setSession(null);
+          void clearCloudBookCache(null);
           showToast('Signed out. Showing demo shelf.');
         }}
       />
